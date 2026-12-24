@@ -562,10 +562,28 @@ describe("zernio v2 webhooks (Standard Webhooks)", () => {
     })).toMatchObject({ conversationId: `${IG}:aWdfZAG06MTpEXAMPLE1`, message: { id: "aWdfZAG1faXRlbTpEXAMPLE3" } });
   });
 
-  it("routes events to jobs, also when Zernio cut a large payload down to its ids", () => {
+  it("reads why a post failed from both webhook formats", () => {
+    const entry = (error: unknown) => ({ platform: "instagram", accountId: IG, status: "failed", error });
+    const post = { id: "6a0f1c2d3e4f5a6b7c8d9f10", status: "failed" };
+    const expected = { type: "post.failed", platforms: [{ platform: "instagram", accountId: IG, status: "failed", error: "The video is too long" }] };
+    expect(normalizeEvent({ id: "evt_d", event: "post.failed", timestamp: "2026-10-14T15:00:00.000Z", post: { ...post, platforms: [entry("The video is too long")] } })).toMatchObject(expected);
+    expect(normalizeEvent({ id: "evt_e", type: "post.failed", apiVersion: 2, createdAt: "2026-10-14T15:00:00.000Z", data: { object: { ...post, platforms: [entry({ message: "The video is too long" })] } } })).toMatchObject(expected);
+  });
+
+  it("leaves an event Zernio cut down to its ids to the next check when it needs the full post or comment", () => {
+    const { provider } = setup([]);
+    const cut = (type: string, object: object) => provider.webhookJob({ id: "evt_c", type, apiVersion: 2, createdAt: "2026-10-14T15:00:00.000Z", data: { object }, dataTruncated: true }, { headers: {}, body: "" });
+    const post = { id: "6a0f1c2d3e4f5a6b7c8d9f10", type: "post" };
+    for (const type of ["post.published", "post.partial", "post.failed", "post.platform.published", "post.platform.failed"]) expect(cut(type, post)).toBeNull();
+    expect(cut("comment.received", { id: `${IG}:1:2`, type: "comment" })).toBeNull();
+    expect(cut("post.cancelled", post)).toMatchObject({ jobId: "publishing.post-event", input: { event: { providerPostId: post.id } } });
+    expect(cut("message.received", { id: "m1", type: "message", conversationId: "c1", accountId: IG })).toMatchObject({ jobId: "community.inbox-event" });
+  });
+
+  it("routes events to jobs", () => {
     const { provider } = setup([]);
     const job = (type: string, data: object) => provider.webhookJob({ id: "evt_c", type, apiVersion: 2, createdAt: "2026-10-14T15:00:00.000Z", data }, { headers: {}, body: "" });
-    expect(job("post.failed", { object: { id: "6a0f1c2d3e4f5a6b7c8d9f10", object: "post" }, dataTruncated: true })).toMatchObject({ jobId: "publishing.post-event", dedupeKey: "zernio:evt_c", input: { event: { providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10" } } });
+    expect(job("post.failed", { object: { id: "6a0f1c2d3e4f5a6b7c8d9f10" } })).toMatchObject({ jobId: "publishing.post-event", dedupeKey: "zernio:evt_c", input: { event: { providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10" } } });
     expect(job("analytics.synced", { object: { accountId: IG } })).toEqual({ jobId: "research.own-sync", input: {}, dedupeKey: "zernio:own-sync:2026-10-14T15" });
     expect(job("post.external.created", { accountId: IG, object: { platformPostId: "1", platform: "instagram" } })).toMatchObject({ jobId: "research.own-sync" });
     expect(job("account.disconnected", { object: { id: IG, platform: "instagram" } })).toMatchObject({ jobId: "publishing.sync-accounts" });

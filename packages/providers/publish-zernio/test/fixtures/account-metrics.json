@@ -1,0 +1,40 @@
+{
+  "data": [
+    {
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e01",
+      "platform": "instagram",
+      "date": "2026-10-02",
+      "metrics": {
+        "followers": 1219
+      }
+    },
+    {
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e01",
+      "platform": "instagram",
+      "date": "2026-10-01",
+      "metrics": {
+        "followers": 1204
+      }
+    },
+    {
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e01",
+      "platform": "instagram",
+      "date": "bad",
+      "metrics": {
+        "followers": 1
+      }
+    },
+    {
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e01",
+      "platform": "instagram",
+      "date": "2026-10-03",
+      "metrics": {
+        "followers": null
+      }
+    }
+  ],
+  "pagination": {
+    "nextCursor": null,
+    "hasMore": false
+  }
+}

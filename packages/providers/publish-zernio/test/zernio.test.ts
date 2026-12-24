@@ -1,10 +1,11 @@
 import { createHmac } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { ProviderError, parseConfig, silentLogger, type PublishRequest } from "@attentionos/core";
 import {
-  create, createWebhookHandler, idempotencyUuid, keywordVariants, mapAnalytics, mapFollowerStats, mapRetention, normalizeEvent, verifyWebhook, WebhookError,
+  create, createWebhookHandler, idempotencyUuid, keywordVariants, mapPostMetrics, mapRetention, normalizeEvent, verifyWebhook, WebhookError,
 } from "../src/index.ts";
 import { fakeFetch, fixture, noSleep, type Route } from "./fake-fetch.ts";
 
@@ -15,6 +16,8 @@ const raw = (name: string) => readFileSync(join(FIX, name), "utf8").trim();
 const IG = "6a0f1c2d3e4f5a6b7c8d9e01";
 const TT = "6a0f1c2d3e4f5a6b7c8d9e02";
 const SECRET = "whsec_demo_examplebrand_0123456789";
+
+const lastPage = { nextCursor: null, hasMore: false };
 
 function setup(routes: Route[], secrets: Record<string, string> = {}) {
   const ff = fakeFetch(routes);
@@ -43,7 +46,7 @@ const reel: PublishRequest = {
 
 describe("zernio accounts", () => {
   it("maps accounts, platform names and reconnect status; skips platforms AttentionOS doesn't use", async () => {
-    const { provider, calls } = setup([{ method: "GET", match: "/api/v1/accounts", respond: { body: f("accounts.json") } }], { ZERNIO_PROFILE_ID: "6a0f1c2d3e4f5a6b7c8d9e00" });
+    const { provider, calls } = setup([{ method: "GET", match: "/v2/accounts", respond: { body: f("accounts.json") } }], { ZERNIO_PROFILE_ID: "6a0f1c2d3e4f5a6b7c8d9e00" });
     const accounts = await provider.listAccounts();
     expect(accounts).toEqual([
       { providerAccountId: IG, platform: "instagram", handle: "examplebrand.studio", displayName: "Examplebrand Studio", status: "connected" },
@@ -54,16 +57,28 @@ describe("zernio accounts", () => {
     expect(new URL(calls[0]!.url).searchParams.get("profileId")).toBe("6a0f1c2d3e4f5a6b7c8d9e00");
   });
 
-  it("asks for every account in one call: Zernio rejects page or limit sent alone", async () => {
-    const { provider, calls } = setup([{ method: "GET", match: "/api/v1/accounts", respond: { body: { accounts: [] } } }]);
-    const h = await provider.health();
-    expect(h.detail).toContain("no social accounts are connected");
-    const params = new URL(calls[0]!.url).searchParams;
-    expect([...params.keys()]).toEqual([]);
+  it("follows the cursor to the last account, through a page that comes back empty", async () => {
+    const [first, ...others] = (f("accounts.json") as { data: unknown[] }).data;
+    const { provider, calls } = setup([{
+      method: "GET", match: "/v2/accounts",
+      respond: [
+        { body: { data: [first], pagination: { nextCursor: "c1", hasMore: true } } },
+        { body: { data: [], pagination: { nextCursor: "c2", hasMore: true } } },
+        { body: { data: others, pagination: lastPage } },
+      ],
+    }]);
+    expect(await provider.listAccounts()).toHaveLength(3);
+    expect(calls.map((c) => new URL(c.url).searchParams.get("cursor"))).toEqual([null, "c1", "c2"]);
+    expect(new URL(calls[0]!.url).searchParams.get("limit")).toBe("100");
+  });
+
+  it("health says when no social accounts are connected", async () => {
+    const { provider } = setup([{ method: "GET", match: "/v2/accounts", respond: { body: { data: [], pagination: lastPage } } }]);
+    expect((await provider.health()).detail).toContain("no social accounts are connected");
   });
 
   it("health reports accounts that need reconnecting, in plain language", async () => {
-    const { provider } = setup([{ method: "GET", match: "/api/v1/accounts", respond: { body: f("accounts.json") } }]);
+    const { provider } = setup([{ method: "GET", match: "/v2/accounts", respond: { body: f("accounts.json") } }]);
     const h = await provider.health();
     expect(h.ok).toBe(false);
     expect(h.detail).toContain("tiktok @examplebrand.studio need reconnecting");
@@ -81,7 +96,7 @@ describe("zernio accounts", () => {
 
 describe("zernio publishing", () => {
   it("creates a scheduled reel with the documented body and a stable idempotency key", async () => {
-    const { provider, calls } = setup([{ method: "POST", match: "/api/v1/posts", respond: { status: 201, body: f("post-scheduled.json") } }]);
+    const { provider, calls } = setup([{ method: "POST", match: "/v2/posts", respond: { status: 201, body: f("post-scheduled.json") } }]);
     const res = await provider.publish(reel);
     expect(res).toEqual({ providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", status: "scheduled", scheduledAt: "2026-10-14T12:00:00.000Z" });
     const call = calls[0]!;
@@ -93,57 +108,84 @@ describe("zernio publishing", () => {
       platforms: [{
         platform: "instagram",
         accountId: IG,
-        platformSpecificData: { shareToFeed: true, collaborators: ["demo_reader_3"], firstComment: "Guide link in bio." },
+        platformOptions: { shareToFeed: true, collaborators: ["demo_reader_3"], firstComment: "Guide link in bio." },
       }],
       metadata: { attentionosKey: reel.idempotencyKey },
+      externalId: reel.idempotencyKey,
       scheduledFor: "2026-10-14T12:00:00.000Z",
     });
   });
 
   it("trial reels use trialParams and are never shared to the feed", async () => {
-    const { provider, calls } = setup([{ method: "POST", match: "/api/v1/posts", respond: { status: 201, body: f("post-scheduled.json") } }]);
+    const { provider, calls } = setup([{ method: "POST", match: "/v2/posts", respond: { status: 201, body: f("post-scheduled.json") } }]);
     await provider.publish({ ...reel, options: { instagram: { trialReel: true, shareToFeed: true } } });
-    const data = (calls[0]!.body as { platforms: { platformSpecificData: Record<string, unknown> }[] }).platforms[0]!.platformSpecificData;
+    const data = (calls[0]!.body as { platforms: { platformOptions: Record<string, unknown> }[] }).platforms[0]!.platformOptions;
     expect(data).toEqual({ shareToFeed: false, trialParams: { graduationStrategy: "MANUAL" } });
   });
 
   it("trial reels graduate automatically only when asked (SS_PERFORMANCE), and never from a stray value", async () => {
     const { provider, calls } = setup([
-      { method: "POST", match: "/api/v1/posts", respond: { status: 201, body: f("post-scheduled.json") } },
-      { method: "POST", match: "/api/v1/posts", respond: { status: 201, body: f("post-scheduled.json") } },
+      { method: "POST", match: "/v2/posts", respond: { status: 201, body: f("post-scheduled.json") } },
+      { method: "POST", match: "/v2/posts", respond: { status: 201, body: f("post-scheduled.json") } },
     ]);
     await provider.publish({ ...reel, options: { instagram: { trialReel: true, trialGraduation: "SS_PERFORMANCE" } } });
     await provider.publish({ ...reel, options: { instagram: { trialReel: true, trialGraduation: "AUTO" as never } } });
-    const data = (i: number) => (calls[i]!.body as { platforms: { platformSpecificData: Record<string, unknown> }[] }).platforms[0]!.platformSpecificData;
+    const data = (i: number) => (calls[i]!.body as { platforms: { platformOptions: Record<string, unknown> }[] }).platforms[0]!.platformOptions;
     expect(data(0)).toEqual({ shareToFeed: false, trialParams: { graduationStrategy: "SS_PERFORMANCE" } });
     expect(data(1)).toEqual({ shareToFeed: false, trialParams: { graduationStrategy: "MANUAL" } });
   });
 
-  it("puts TikTok privacy, AI label and consent flags in root tiktokSettings and publishes now without a schedule", async () => {
-    const { provider, calls } = setup([{ method: "POST", match: "/api/v1/posts", respond: { status: 201, body: f("post-scheduled.json") } }]);
+  it("puts TikTok privacy, AI label and consent flags in platformOptions and publishes now without a schedule", async () => {
+    const { provider, calls } = setup([{ method: "POST", match: "/v2/posts", respond: { status: 201, body: f("post-scheduled.json") } }]);
     await provider.publish({ ...reel, platform: "tiktok", accountId: TT, scheduledAt: undefined, options: { tiktok: { privacy: "public", aiGenerated: false, allowDuet: false } } });
     const body = calls[0]!.body as Record<string, unknown>;
     expect(body.publishNow).toBe(true);
     expect(body.scheduledFor).toBeUndefined();
-    expect(body.tiktokSettings).toEqual({
-      privacy_level: "PUBLIC_TO_EVERYONE", allow_comment: true, allow_duet: false, allow_stitch: true, video_made_with_ai: false,
-      content_preview_confirmed: true, express_consent_given: true,
+    expect((body.platforms as { platformOptions: unknown }[])[0]!.platformOptions).toEqual({
+      privacyLevel: "PUBLIC_TO_EVERYONE", allowComment: true, allowDuet: false, allowStitch: true, videoMadeWithAi: false,
+      contentPreviewConfirmed: true, expressConsentGiven: true,
     });
   });
 
   it("treats Zernio's duplicate-content 409 as the existing post (nothing is posted twice)", async () => {
     const { provider } = setup([
-      { method: "POST", match: "/api/v1/posts", respond: { status: 409, body: f("error-duplicate.json") } },
-      { method: "GET", match: "/api/v1/posts/6a0f1c2d3e4f5a6b7c8d9f10", respond: { body: f("post-published.json") } },
+      { method: "POST", match: "/v2/posts", respond: { status: 409, body: f("error-duplicate.json") } },
+      { method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f10", respond: { body: f("post-published.json") } },
     ]);
     const res = await provider.publish(reel);
     expect(res).toMatchObject({ providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", status: "published", platformPostId: "18000000000000042" });
   });
 
+  it("reports a post sent now as on its way, also when Zernio answers that it is scheduled", async () => {
+    const { provider } = setup([{ method: "POST", match: "/v2/posts", respond: { status: 202, body: f("post-scheduled.json") } }]);
+    expect((await provider.publish({ ...reel, scheduledAt: undefined })).status).toBe("publishing");
+  });
+
+  describe("when a retry no longer matches the first request", () => {
+    const reused: Route = { method: "POST", match: "/v2/posts", respond: { status: 422, body: { error: { code: "idempotency_key_reused", type: "invalid_request_error", message: "This Idempotency-Key was already used with a different request." } } } };
+    const found = (data: unknown[]): Route => ({ method: "GET", match: "/v2/posts", respond: { body: { data, pagination: lastPage } } });
+
+    it("returns the post the first request made", async () => {
+      const { provider, calls } = setup([reused, found([f("post-scheduled.json")])]);
+      expect(await provider.publish({ ...reel, scheduledAt: undefined })).toMatchObject({ providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", status: "scheduled" });
+      expect(new URL(calls[1]!.url).searchParams.get("externalId")).toBe(reel.idempotencyKey);
+    });
+
+    it("says to check the calendar when that post can't be found", async () => {
+      const { provider } = setup([reused, found([])]);
+      await expect(provider.publish(reel)).rejects.toThrow(/Check your Zernio calendar/);
+    });
+  });
+
+  it("treats a request still in progress as one to retry", async () => {
+    const { provider } = setup([{ method: "POST", match: "/v2/posts", respond: { status: 409, body: { error: { code: "idempotency_conflict", type: "invalid_request_error", message: "still in progress" } } } }]);
+    await expect(provider.publish(reel)).rejects.toMatchObject({ code: "upstream" });
+  });
+
   it("maps published and failed posts", async () => {
     const { provider } = setup([
-      { method: "GET", match: "/api/v1/posts/6a0f1c2d3e4f5a6b7c8d9f10", respond: { body: f("post-published.json") } },
-      { method: "GET", match: "/api/v1/posts/6a0f1c2d3e4f5a6b7c8d9f11", respond: { body: f("post-failed.json") } },
+      { method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f10", respond: { body: f("post-published.json") } },
+      { method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f11", respond: { body: f("post-failed.json") } },
     ]);
     expect(await provider.getPost("6a0f1c2d3e4f5a6b7c8d9f10")).toEqual({
       providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", status: "published", url: "https://www.instagram.com/reel/QF0000demo/",
@@ -154,7 +196,7 @@ describe("zernio publishing", () => {
 
   it("retries 429s honoring Retry-After, then succeeds", async () => {
     const { provider, sleeps } = setup([{
-      method: "GET", match: "/api/v1/posts/6a0f1c2d3e4f5a6b7c8d9f10",
+      method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f10",
       respond: [{ status: 429, body: f("error-rate.json"), headers: { "retry-after": "2" } }, { body: f("post-published.json") }],
     }]);
     await provider.getPost("6a0f1c2d3e4f5a6b7c8d9f10");
@@ -163,7 +205,7 @@ describe("zernio publishing", () => {
 
   it("uses details.retryAfterSeconds when the header is missing", async () => {
     const { provider, sleeps } = setup([{
-      method: "GET", match: "/api/v1/posts/6a0f1c2d3e4f5a6b7c8d9f10",
+      method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f10",
       respond: [{ status: 429, body: f("error-rate.json") }, { body: f("post-published.json") }],
     }]);
     await provider.getPost("6a0f1c2d3e4f5a6b7c8d9f10");
@@ -173,7 +215,7 @@ describe("zernio publishing", () => {
   it("maps vendor errors to ProviderError codes", async () => {
     const { provider } = setup([{ method: "GET", match: /\/posts\//, respond: { status: 401, body: f("error-auth.json") } }]);
     await expect(provider.getPost("6a0f1c2d3e4f5a6b7c8d9f10")).rejects.toMatchObject({ code: "auth", provider: "zernio" });
-    const { provider: p2 } = setup([{ method: "GET", match: /\/posts\//, respond: { status: 500, body: { error: "boom", type: "api_error" } } }]);
+    const { provider: p2 } = setup([{ method: "GET", match: /\/posts\//, respond: { status: 500, body: { error: { code: "internal_error", type: "api_error", message: "boom" } } } }]);
     const err = await p2.getPost("6a0f1c2d3e4f5a6b7c8d9f10").catch((e: unknown) => e);
     expect(err).toBeInstanceOf(ProviderError);
     expect((err as ProviderError).code).toBe("upstream");
@@ -188,13 +230,58 @@ describe("zernio publishing", () => {
     await expect(provider.uploadMedia({ kind: "video", localPath: join(FIX, "..", "fake-fetch.ts").replace(/\.ts$/, ".mp4") })).rejects.toMatchObject({ code: "invalid_request" });
     expect(ff.calls).toHaveLength(0);
   });
+
+  describe("uploads", () => {
+    const localPath = join(mkdtempSync(join(tmpdir(), "zernio-")), "notebook-reel.mp4");
+    writeFileSync(localPath, "demo");
+    const local: PublishRequest = { ...reel, media: [{ kind: "video", localPath }] };
+    const file = (n: number) => ({ id: `up_${n}`, uploadUrl: `https://uploads.example/up_${n}`, url: `https://media.example/up_${n}.mp4`, expiresIn: 3600 });
+    const posts: Route = { method: "POST", match: "/v2/posts", respond: { status: 201, body: f("post-scheduled.json") } };
+    const done = (n: number, respond: Route["respond"] = { body: { id: `up_${n}`, status: "completed" } }): Route => ({ method: "POST", match: `/v2/media/uploads/up_${n}/complete`, respond });
+    const mediaUrl = (body: unknown) => (body as { mediaItems: { url: string }[] }).mediaItems[0]!.url;
+
+    it("uploads a local file, confirms it and posts its URL", async () => {
+      const { provider, calls } = setup([{ method: "POST", match: "/v2/media/uploads", respond: { status: 201, body: file(1) } }, { method: "PUT", match: "/up_1", respond: {} }, done(1), posts]);
+      await provider.publish(local);
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /v2/media/uploads", "PUT /up_1", "POST /v2/media/uploads/up_1/complete", "POST /v2/posts"]);
+      expect(calls[0]!.body).toEqual({ filename: "notebook-reel.mp4", contentType: "video/mp4", size: 4 });
+      expect(calls[1]!.headers.authorization).toBeUndefined();
+      expect(mediaUrl(calls[3]!.body)).toBe("https://media.example/up_1.mp4");
+    });
+
+    it("sends the same upload key when the same post is sent again, and a new one for a standalone upload", async () => {
+      const { provider, calls } = setup([{ method: "POST", match: "/v2/media/uploads", respond: { status: 201, body: file(1) } }, { method: "PUT", match: "/up_1", respond: {} }, done(1), posts]);
+      await provider.publish(local);
+      await provider.publish(local);
+      await provider.uploadMedia(local.media[0]!);
+      const keys = calls.filter((c) => c.path === "/v2/media/uploads").map((c) => c.headers["idempotency-key"]);
+      expect(keys[1]).toBe(keys[0]);
+      expect(keys[2]).not.toBe(keys[0]);
+    });
+
+    it("keeps the stored file when the upload link of a late retry has expired", async () => {
+      const { provider, calls } = setup([{ method: "POST", match: "/v2/media/uploads", respond: { status: 201, body: file(1) } }, { method: "PUT", match: "/up_1", respond: { status: 403 } }, done(1), posts]);
+      await provider.publish(local);
+      expect(mediaUrl(calls.at(-1)!.body)).toBe("https://media.example/up_1.mp4");
+    });
+
+    it("uploads again with a new link when the old one expired and the file never arrived", async () => {
+      const { provider, calls } = setup([
+        { method: "POST", match: "/v2/media/uploads", respond: [{ status: 201, body: file(1) }, { status: 201, body: file(2) }] },
+        { method: "PUT", match: "/up_1", respond: { status: 403 } }, { method: "PUT", match: "/up_2", respond: {} },
+        done(1, { status: 404, body: { error: { code: "invalid_field_value", type: "not_found", message: "No uploaded file for this upload id." } } }), done(2), posts,
+      ]);
+      await provider.publish(local);
+      expect(mediaUrl(calls.at(-1)!.body)).toBe("https://media.example/up_2.mp4");
+    });
+  });
 });
 
 describe("zernio inbox", () => {
   it("creates a post-scoped comment-to-DM automation with case variants, word matching and a follow gate", async () => {
     const { provider, calls } = setup([
-      { method: "GET", match: "/api/v1/accounts", respond: { body: f("accounts.json") } },
-      { method: "POST", match: "/api/v1/comment-automations", respond: { status: 201, body: f("automation-created.json") } },
+      { method: "GET", match: "/v2/accounts", respond: { body: f("accounts.json") } },
+      { method: "POST", match: "/v2/automations", respond: { status: 201, body: f("automation-created.json") } },
     ]);
     const res = await provider.createDmAutomation({
       accountId: IG, platform: "instagram", providerPostId: "18000000000000042", keyword: "Stitch", matchMode: "exact_word",
@@ -204,50 +291,70 @@ describe("zernio inbox", () => {
     expect(res).toEqual({ id: "6a0f1c2d3e4f5a6b7c8d9a01", keyword: "Stitch", providerPostId: "18000000000000042", active: true });
     const body = calls.find((c) => c.method === "POST")!.body as Record<string, unknown>;
     expect(body).toMatchObject({
-      profileId: "6a0f1c2d3e4f5a6b7c8d9e00",
-      accountId: IG,
-      trigger: "comment",
-      platformPostId: "18000000000000042",
-      keywords: ["stitch", "Stitch", "STITCH"],
-      matchMode: "word",
-      buttons: [{ type: "url", title: "Get the guide", url: "https://examplebrand.example/guide/stitch?utm_content=stitch_12" }],
-      commentReply: "Sent you a DM.",
-      publicReplyPolicy: "after_dm",
-      audience: { followerStatus: "follower", whenUnknown: "verify" },
-      repeatPolicy: { mode: "once" },
-      isActive: true,
+      status: "active",
+      trigger: {
+        type: "comment.keyword", profileId: "6a0f1c2d3e4f5a6b7c8d9e00", accountId: IG, platformPostId: "18000000000000042", entry: ["audience"],
+        filter: { left: { var: "comment.text" }, op: "matches_text", right: { keywords: ["stitch", "Stitch", "STITCH"], mode: "word" } },
+      },
+      limits: { repeat: { mode: "once" } },
     });
-    expect(body.postId).toBeUndefined();
+    const { nodes, edges } = body.graph as { nodes: { id: string; config: Record<string, unknown> }[]; edges: { source: string; target: string }[] };
+    expect(nodes.map((n) => n.id)).toEqual(["audience", "gate", "decline", "gate_wait", "gate_check", "nudge", "dm", "reply"]);
+    expect(nodes.find((n) => n.id === "dm")!.config).toEqual({
+      via: "trigger", text: "Here's the stitching guide.",
+      buttons: [{ type: "url", title: "Get the guide", url: "https://examplebrand.example/guide/stitch?utm_content=stitch_12" }],
+    });
+    expect(nodes.find((n) => n.id === "gate")!.config).toMatchObject({ unlock: "follow", confirmLabel: "I'm following" });
+    expect(nodes.find((n) => n.id === "reply")!.config).toMatchObject({ text: "Sent you a DM.", publicReplyPolicy: "after_dm" });
+    for (const e of edges) expect(nodes.map((n) => n.id)).toEqual(expect.arrayContaining([e.source, e.target]));
+    expect((body.trigger as Record<string, unknown>).postId).toBeUndefined();
   });
 
   it("binds to a Zernio post id (works before the post is live) and refuses account-wide automations", async () => {
     const { provider, calls } = setup([
-      { method: "POST", match: "/api/v1/comment-automations", respond: { status: 201, body: f("automation-created.json") } },
+      { method: "POST", match: "/v2/automations", respond: { status: 201, body: f("automation-created.json") } },
     ], { ZERNIO_PROFILE_ID: "6a0f1c2d3e4f5a6b7c8d9e00" });
     await provider.createDmAutomation({ accountId: IG, platform: "instagram", providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", keyword: "stitch", matchMode: "contains", dmText: "Here you go." });
-    expect(calls[0]!.body).toMatchObject({ postId: "6a0f1c2d3e4f5a6b7c8d9f10", matchMode: "contains" });
+    expect(calls[0]!.body).toMatchObject({
+      trigger: { postId: "6a0f1c2d3e4f5a6b7c8d9f10", entry: ["dm"], filter: { right: { mode: "contains" } } },
+      graph: { nodes: [{ id: "dm" }], edges: [] },
+    });
     await expect(provider.createDmAutomation({ accountId: IG, platform: "instagram", providerPostId: null, keyword: "stitch", matchMode: "contains", dmText: "x" }))
       .rejects.toMatchObject({ code: "invalid_request" });
     await expect(provider.createDmAutomation({ accountId: IG, platform: "facebook", providerPostId: "1", keyword: "stitch", matchMode: "contains", dmText: "x", requireFollow: true }))
       .rejects.toThrow(/follow gate only works on Instagram/);
   });
 
+  it("uses a new key per call, so a keyword turned off and on again gets a new automation", async () => {
+    const { provider, calls } = setup([{ method: "POST", match: "/v2/automations", respond: { status: 201, body: f("automation-created.json") } }], { ZERNIO_PROFILE_ID: "6a0f1c2d3e4f5a6b7c8d9e00" });
+    const req = { accountId: IG, platform: "instagram", providerPostId: "18000000000000042", keyword: "stitch", matchMode: "exact_word", dmText: "Here you go." } as const;
+    await provider.createDmAutomation(req);
+    await provider.createDmAutomation(req);
+    expect(calls[0]!.headers["idempotency-key"]).toBeDefined();
+    expect(calls[1]!.headers["idempotency-key"]).not.toBe(calls[0]!.headers["idempotency-key"]);
+  });
+
   it("lists automations for one account", async () => {
-    const { provider } = setup([{ method: "GET", match: "/api/v1/comment-automations", respond: { body: f("automations.json") } }]);
-    expect(await provider.listDmAutomations(IG)).toEqual([{ id: "6a0f1c2d3e4f5a6b7c8d9a01", keyword: "stitch", providerPostId: "18000000000000042", active: true }]);
+    const { provider, calls } = setup([{ method: "GET", match: "/v2/automations", respond: { body: f("automations.json") } }]);
+    expect(await provider.listDmAutomations(IG)).toEqual([
+      { id: "6a0f1c2d3e4f5a6b7c8d9a01", keyword: "stitch", providerPostId: "18000000000000042", active: true },
+      { id: "6a0f1c2d3e4f5a6b7c8d9a02", keyword: "glue", providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", active: false },
+    ]);
+    const params = new URL(calls[0]!.url).searchParams;
+    expect([params.get("kind"), params.get("accountId")]).toEqual(["comment", IG]);
   });
 
   it("lists conversations and messages with account-qualified ids", async () => {
     const { provider, calls } = setup([
-      { method: "GET", match: "/api/v1/inbox/conversations", respond: { body: f("conversations.json") } },
-      { method: "GET", match: /\/inbox\/conversations\/[^/]+\/messages/, respond: { body: f("messages.json") } },
+      { method: "GET", match: "/v2/conversations", respond: { body: f("conversations.json") } },
+      { method: "GET", match: /\/v2\/conversations\/[^/]+\/messages/, respond: { body: f("messages.json") } },
     ]);
     const convs = await provider.listConversations(IG, { since: "2026-10-05T00:00:00Z" });
-    expect(convs).toEqual([{ id: `${IG}:6a0f1c2d3e4f5a6b7c8d9c01`, lastMessageAt: "2026-10-09T15:00:00.000Z", participant: "demo_reader_1" }]);
+    expect(convs).toEqual([{ id: `${IG}:aWdfZAG06MTpEXAMPLE1`, lastMessageAt: "2026-10-09T15:00:00.000Z", participant: "demo_reader_1" }]);
     const msgs = await provider.listMessages(convs[0]!.id);
     expect(msgs[0]).toEqual({
-      id: "6a0f1c2d3e4f5a6b7c8d9d02", conversationId: convs[0]!.id, platform: "instagram",
-      from: { id: "17841400000000777", handle: "demo_reader_1" }, text: "Thanks! Do you run workshops for teams?", at: "2026-10-09T15:00:00.000Z", direction: "in",
+      id: "aWdfZAG1faXRlbTpEXAMPLE2", conversationId: convs[0]!.id, platform: "instagram",
+      from: { id: "17841400000000777", name: "Demo Reader" }, text: "Thanks! Do you run workshops for teams?", at: "2026-10-09T15:00:00.000Z", direction: "in",
     });
     expect(msgs[1]!.direction).toBe("out");
     expect(new URL(calls[1]!.url).searchParams.get("accountId")).toBe(IG);
@@ -255,86 +362,95 @@ describe("zernio inbox", () => {
 
   it("sends a DM with an idempotency key and maps thread-control conflicts", async () => {
     const { provider, calls } = setup([
-      { method: "POST", match: /\/inbox\/conversations\/c1\/messages/, respond: { body: { success: true, data: { messageId: "m-1" } } } },
-      { method: "POST", match: /\/inbox\/conversations\/c2\/messages/, respond: { status: 409, body: f("error-thread-owner.json") } },
+      { method: "POST", match: "/v2/messages", respond: [{ body: { conversationId: "c1", messageId: "m-1", messageIds: ["m-1"] } }, { status: 409, body: f("error-thread-owner.json") }] },
     ]);
     expect(await provider.sendMessage(`${IG}:c1`, "Yes, every other Saturday.")).toEqual({ id: "m-1" });
-    expect(calls[0]!.body).toEqual({ accountId: IG, message: "Yes, every other Saturday." });
+    expect(calls[0]!.body).toEqual({ conversationId: "c1", accountId: IG, message: "Yes, every other Saturday." });
     expect(calls[0]!.headers["idempotency-key"]).toBeDefined();
     await expect(provider.sendMessage(`${IG}:c2`, "hi")).rejects.toMatchObject({ code: "conflict" });
   });
 
+  it("lists other people's comments on a post, with ids replyToComment takes", async () => {
+    const { provider, calls } = setup([
+      { method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f10", respond: { body: f("post-published.json") } },
+      { method: "GET", match: "/v2/comments", respond: { body: f("comments.json") } },
+    ]);
+    expect(await provider.listComments("6a0f1c2d3e4f5a6b7c8d9f10")).toEqual([{
+      id: `${IG}:18000000000000042:18050000000000001`, providerPostId: "18000000000000042", platform: "instagram",
+      from: { id: "17841400000000888", handle: "demo_reader_3" }, text: "STITCH please!", at: "2026-10-14T12:30:00.000Z",
+    }]);
+    const params = new URL(calls[1]!.url).searchParams;
+    expect([params.get("accountId"), params.get("postId")]).toEqual([IG, "18000000000000042"]);
+  });
+
+  it("answers not_found for a post published outside Zernio, so comment triage skips it", async () => {
+    const { provider, calls } = setup([]);
+    await expect(provider.listComments("18000000000000099")).rejects.toMatchObject({ code: "not_found" });
+    expect(calls).toHaveLength(0);
+  });
+
   it("replies to a comment using the composite comment id", async () => {
-    const { provider, calls } = setup([{ method: "POST", match: /\/inbox\/comments\/18000000000000042$/, respond: { body: { success: true, commentId: "c-9" } } }]);
-    expect(await provider.replyToComment(`${IG}:18000000000000042:18050000000000001`, "Sent!")).toEqual({ id: "c-9" });
-    expect(calls[0]!.body).toEqual({ accountId: IG, message: "Sent!", commentId: "18050000000000001" });
+    const id = `${IG}:18000000000000042:18050000000000001`;
+    const { provider, calls } = setup([{ method: "POST", match: `/v2/comments/${encodeURIComponent(id)}/replies`, respond: { status: 201, body: { id: "c-9", platformCommentId: "9" } } }]);
+    expect(await provider.replyToComment(id, "Sent!")).toEqual({ id: "c-9" });
+    expect(calls[0]!.body).toEqual({ text: "Sent!" });
+    expect(calls[0]!.headers["idempotency-key"]).toBeDefined();
+  });
+
+  it("still replies to comments stored with the Zernio post id, from before this version", async () => {
+    const { provider, calls } = setup([
+      { method: "GET", match: "/v2/posts/6a0f1c2d3e4f5a6b7c8d9f10", respond: { body: f("post-published.json") } },
+      { method: "POST", match: /\/replies$/, respond: { status: 201, body: { id: "c-9" } } },
+    ]);
+    await provider.replyToComment(`${IG}:6a0f1c2d3e4f5a6b7c8d9f10:18050000000000001`, "Sent!");
+    expect(decodeURIComponent(calls[1]!.path)).toBe(`/v2/comments/${IG}:18000000000000042:18050000000000001/replies`);
   });
 });
 
 describe("zernio analytics", () => {
-  it("maps per-post metrics, converting watch time to seconds and skip rate to 0–1, skipping unsynced platforms", async () => {
-    const { provider } = setup([{ method: "GET", match: "/api/v1/analytics", respond: { body: f("analytics.json") } }]);
-    const rows = await provider.listPostMetrics(IG, { since: "2026-10-01T00:00:00Z" });
-    expect(rows).toHaveLength(1);
-    expect(rows[0]).toMatchObject({
+  it("maps per-post metrics, converting watch time to seconds and skip rate to 0–1", async () => {
+    const { provider, calls } = setup([{ method: "GET", match: "/v2/metrics/posts", respond: { body: f("post-metrics.json") } }]);
+    const [ig, tt, ...rest] = await provider.listPostMetrics(IG, { since: "2026-10-01T00:00:00Z" });
+    expect(rest).toEqual([]);
+    expect(ig).toMatchObject({
       platformPostId: "18000000000000042", providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", platform: "instagram", capturedAt: "2026-10-14T16:00:00.000Z",
+      caption: "Three ways to make a hand-bound notebook last.", durationS: 18,
       views: 9100, reach: 4100, likes: 320, comments: 58, shares: 21, saves: 44, profileVisits: 37, avgWatchTimeS: 6.4, skipRate: 0.415,
     });
-    expect(rows[0]!.follows).toBeUndefined();
-    expect((rows[0]!.raw as { aos?: unknown }).aos).toEqual({ impressions: 5400 });
+    expect(ig!.follows).toBeUndefined();
+    expect((ig!.raw as { aos?: unknown }).aos).toEqual({ impressions: 5400 });
+    expect(tt).toMatchObject({ platform: "tiktok", avgWatchTimeS: 7.5, completionRate: 0.21, follows: 12, profileVisits: 40 });
+    expect((tt!.raw as { aos?: unknown }).aos).toEqual({ clicks: 9, reposts: 3, retention: [{ t: 0, pct: 100 }, { t: 2, pct: 80.4 }, { t: 10, pct: 50 }] });
+    const params = Object.fromEntries(new URL(calls[0]!.url).searchParams);
+    expect(params).toMatchObject({ accountId: IG, syncStatus: "synced", fromDate: "2026-10-01" });
   });
 
   it("reads every account the key can see for \"me\" (no accounts synced yet), scoped to the profile when set", async () => {
-    const body = {
-      posts: [{
-        _id: "6a0f1c2d3e4f5a6b7c8d9f11",
-        platforms: [
-          { platform: "instagram", accountId: IG, platformPostId: "18000000000000043", syncStatus: "synced", analytics: { views: 10 } },
-          { platform: "tiktok", accountId: { _id: TT }, platformPostId: "7400000000000000002", syncStatus: "synced", analytics: { views: 20 } },
-        ],
-      }],
-    };
-    const { provider, calls } = setup([{ method: "GET", match: "/api/v1/analytics", respond: { body } }], { ZERNIO_PROFILE_ID: "6a0f1c2d3e4f5a6b7c8d9e00" });
-    const rows = await provider.listPostMetrics("me");
-    expect(rows.map((r) => r.platform)).toEqual(["instagram", "tiktok"]);
+    const { provider, calls } = setup([{ method: "GET", match: "/v2/metrics/posts", respond: { body: f("post-metrics.json") } }], { ZERNIO_PROFILE_ID: "6a0f1c2d3e4f5a6b7c8d9e00" });
+    expect((await provider.listPostMetrics("me")).map((r) => r.platform)).toEqual(["instagram", "tiktok"]);
     const params = new URL(calls[0]!.url).searchParams;
     expect(params.has("accountId")).toBe(false);
     expect(params.get("profileId")).toBe("6a0f1c2d3e4f5a6b7c8d9e00");
-
-    const one = setup([{ method: "GET", match: "/api/v1/analytics", respond: { body } }]);
-    expect((await one.provider.listPostMetrics(IG)).map((r) => r.platform)).toEqual(["instagram"]);
-    expect(new URL(one.calls[0]!.url).searchParams.get("accountId")).toBe(IG);
   });
 
-  it("reads other platforms' names for watch time, completion, follows and clicks, and keeps retention curves", () => {
-    const tt = mapAnalytics({
-      platform: "tiktok", platformPostId: "1", capturedAt: "2026-10-14T00:00:00.000Z",
-      analytics: { views: 5000, averageTimeWatched: 7.5, fullVideoWatchedRate: 0.21, newFollowers: 12, profile_views: 40, website_clicks: 9, reposts: 3 },
-    });
-    expect(tt).toMatchObject({ avgWatchTimeS: 7.5, completionRate: 0.21, follows: 12, profileVisits: 40 });
-    expect((tt.raw as { aos: unknown }).aos).toEqual({ clicks: 9, reposts: 3 });
-    const yt = mapAnalytics({
-      platform: "youtube", platformPostId: "2", capturedAt: "x",
-      analytics: { views: 100, averageViewDuration: 20, averageViewPercentage: 45.5, subscribersGained: 2, videoDurationSeconds: 40,
-        audienceRetention: [{ elapsedVideoTimeRatio: 0, audienceWatchRatio: 1 }, { elapsedVideoTimeRatio: 0.5, audienceWatchRatio: 0.6 }] },
-    });
-    expect(yt).toMatchObject({ avgWatchTimeS: 20, completionRate: 0.455, follows: 2, durationS: 40 });
-    expect((yt.raw as { aos: { retention: unknown } }).aos.retention).toEqual([{ t: 0, pct: 100 }, { t: 20, pct: 60 }]);
-    expect(mapRetention([100, 80, 61])).toEqual([{ t: 0, pct: 100 }, { t: 1, pct: 80 }, { t: 2, pct: 61 }]);
-    expect(mapRetention([{ second: 0, pct: 100 }])).toBeUndefined();
-    expect(mapRetention("nope")).toBeUndefined();
+  it("leaves out a watch time of 0 (the post isn't a video) and reads retention in percent or as a share", () => {
+    const image = mapPostMetrics({ platform: "facebook", platformPostId: "1", metrics: { views: 12, averageWatchTime: 0 } }, "x");
+    expect(image).toMatchObject({ views: 12 });
+    expect(image!.avgWatchTimeS).toBeUndefined();
+    expect(mapPostMetrics({ platform: "tiktok", platformPostId: "1", metrics: { completionRate: 21 } }, "x")!.completionRate).toBe(0.21);
+    expect(mapRetention({ 0: 100, 1: 80, 2: 61 })).toEqual([{ t: 0, pct: 100 }, { t: 1, pct: 80 }, { t: 2, pct: 61 }]);
+    expect(mapRetention({ 0: 1 })).toBeUndefined();
+    expect(mapRetention(null)).toBeUndefined();
   });
 
   it("reads daily follower history for one account", async () => {
-    const { provider, calls } = setup([{ method: "GET", match: "/api/v1/accounts/follower-stats", respond: { body: f("follower-stats.json") } }]);
+    const { provider, calls } = setup([{ method: "GET", match: "/v2/metrics/accounts", respond: { body: f("account-metrics.json") } }]);
     const rows = await provider.listAccountStats(IG, { since: "2026-10-01T00:00:00Z" });
     expect(rows).toEqual([
       { day: "2026-10-01", followers: 1204, platform: "instagram", capturedAt: "2026-10-14T16:00:00.000Z" },
       { day: "2026-10-02", followers: 1219, platform: "instagram", capturedAt: "2026-10-14T16:00:00.000Z" },
     ]);
-    expect(calls[0]!.url).toContain("accountIds=" + IG);
-    expect(calls[0]!.url).toContain("fromDate=2026-10-01");
-    expect(mapFollowerStats({}, IG, "x")).toEqual([]);
+    expect(Object.fromEntries(new URL(calls[0]!.url).searchParams)).toMatchObject({ accountId: IG, metrics: "followers", granularity: "day", fromDate: "2026-10-01" });
   });
 });
 
@@ -376,7 +492,7 @@ describe("zernio webhooks", () => {
 
   it("normalises comment.received, conversation.started, analytics.synced and unknown events", () => {
     const c = normalizeEvent(f("webhook-comment-received.json"));
-    expect(c).toMatchObject({ type: "comment.received", accountId: IG, platformPostId: "18000000000000042", comment: { id: `${IG}:6a0f1c2d3e4f5a6b7c8d9f10:18050000000000001`, text: "STITCH please!" } });
+    expect(c).toMatchObject({ type: "comment.received", accountId: IG, platformPostId: "18000000000000042", comment: { id: `${IG}:18000000000000042:18050000000000001`, providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10", text: "STITCH please!" } });
     expect(normalizeEvent(f("webhook-conversation-started.json"))).toMatchObject({ type: "conversation.started", conversationId: `${IG}:6a0f1c2d3e4f5a6b7c8d9c03`, participant: { handle: "demo_reader_4" } });
     expect(normalizeEvent(f("webhook-analytics-synced.json"))).toMatchObject({ type: "analytics.synced", accountId: IG, platform: "instagram" });
     expect(normalizeEvent({ id: "evt_x", event: "review.new", timestamp: "2026-10-14T00:00:00Z" })).toMatchObject({ type: "unknown", event: "review.new" });
@@ -393,6 +509,67 @@ describe("zernio webhooks", () => {
     expect((err as WebhookError).status).toBe(401);
     await expect(createWebhookHandler(undefined)({ headers: {}, body })).rejects.toMatchObject({ status: 401 });
     await expect(handler({ headers: { "x-zernio-signature": sign("nope") }, body: "nope" })).rejects.toMatchObject({ status: 400 });
+  });
+});
+
+describe("zernio v2 webhooks (Standard Webhooks)", () => {
+  const at = 1_792_065_605;
+  const nowMs = at * 1000;
+  const made = `whsec_${Buffer.from("examplebrand-demo-signing-key-01").toString("base64")}`;
+  const headers = (body: string, key: string | Buffer, timestamp = at) => ({
+    "webhook-id": "evt_qf_0101", "webhook-timestamp": String(timestamp),
+    "webhook-signature": `v1,${createHmac("sha256", key).update(`evt_qf_0101.${timestamp}.${body}`).digest("base64")}`,
+  });
+  const body = raw("webhook-v2-post-published.json");
+  const keyBytes = Buffer.from("examplebrand-demo-signing-key-01");
+
+  it("verifies with the decoded whsec_ secret Zernio makes, or with your own text", () => {
+    expect(verifyWebhook(headers(body, keyBytes), body, made, nowMs)).toBe(true);
+    expect(verifyWebhook(headers(body, SECRET), body, SECRET, nowMs)).toBe(true);
+    const h = headers(body, keyBytes);
+    expect(verifyWebhook({ ...h, "webhook-signature": `v1,AAAA ${h["webhook-signature"]}` }, body, made, nowMs)).toBe(true);
+  });
+
+  it("rejects a changed body, another secret, another event id, a missing header and an old timestamp", () => {
+    const h = headers(body, keyBytes);
+    expect(verifyWebhook(h, body + " ", made, nowMs)).toBe(false);
+    expect(verifyWebhook(h, body, SECRET, nowMs)).toBe(false);
+    expect(verifyWebhook({ ...h, "webhook-id": "evt_other" }, body, made, nowMs)).toBe(false);
+    expect(verifyWebhook({ ...h, "webhook-timestamp": undefined }, body, made, nowMs)).toBe(false);
+    expect(verifyWebhook({ ...h, "webhook-timestamp": "soon" }, body, made, nowMs)).toBe(false);
+    expect(verifyWebhook(h, body, made, nowMs + 6 * 60_000)).toBe(false);
+    expect(verifyWebhook(h, body, "", nowMs)).toBe(false);
+  });
+
+  it("gives the same post and comment as the older format, apart from the event id and time", () => {
+    const same = (a: string, b: string) => {
+      const [x, y] = [a, b].map((name) => normalizeEvent(f(name)));
+      expect({ ...y, eventId: x!.eventId, at: x!.at }).toMatchObject(JSON.parse(JSON.stringify(x), (k, v: unknown) => (k === "at" ? undefined : v)) as object);
+    };
+    same("webhook-post-published.json", "webhook-v2-post-published.json");
+    same("webhook-comment-received.json", "webhook-v2-comment-received.json");
+  });
+
+  it("uses the same message and conversation ids as polling", () => {
+    expect(normalizeEvent(f("webhook-v2-message-received.json"))).toMatchObject({
+      type: "message.received", eventId: "evt_qf_0102", conversationId: `${IG}:aWdfZAG06MTpEXAMPLE1`,
+      message: { id: "aWdfZAG1faXRlbTpEXAMPLE3", from: { id: "17841400000000777", name: "Demo Reader" }, text: "How much is the bookbinding workshop?", at: "2026-10-14T12:59:58.000Z", direction: "in" },
+    });
+    expect(normalizeEvent(f("webhook-v2-conversation-started.json"))).toMatchObject({ type: "conversation.started", conversationId: `${IG}:aWdfZAG06MTpEXAMPLE3`, participant: { handle: "demo_reader_4" } });
+    const older = f("webhook-message-received.json") as { message: object; conversation: object };
+    expect(normalizeEvent({
+      ...older, message: { ...older.message, platformMessageId: "aWdfZAG1faXRlbTpEXAMPLE3" }, conversation: { ...older.conversation, platformConversationId: "aWdfZAG06MTpEXAMPLE1" },
+    })).toMatchObject({ conversationId: `${IG}:aWdfZAG06MTpEXAMPLE1`, message: { id: "aWdfZAG1faXRlbTpEXAMPLE3" } });
+  });
+
+  it("routes events to jobs, also when Zernio cut a large payload down to its ids", () => {
+    const { provider } = setup([]);
+    const job = (type: string, data: object) => provider.webhookJob({ id: "evt_c", type, apiVersion: 2, createdAt: "2026-10-14T15:00:00.000Z", data }, { headers: {}, body: "" });
+    expect(job("post.failed", { object: { id: "6a0f1c2d3e4f5a6b7c8d9f10", object: "post" }, dataTruncated: true })).toMatchObject({ jobId: "publishing.post-event", dedupeKey: "zernio:evt_c", input: { event: { providerPostId: "6a0f1c2d3e4f5a6b7c8d9f10" } } });
+    expect(job("analytics.synced", { object: { accountId: IG } })).toEqual({ jobId: "research.own-sync", input: {}, dedupeKey: "zernio:own-sync:2026-10-14T15" });
+    expect(job("post.external.created", { accountId: IG, object: { platformPostId: "1", platform: "instagram" } })).toMatchObject({ jobId: "research.own-sync" });
+    expect(job("account.disconnected", { object: { id: IG, platform: "instagram" } })).toMatchObject({ jobId: "publishing.sync-accounts" });
+    expect(job("review.new", { object: { id: "r1" } })).toBeNull();
   });
 });
 

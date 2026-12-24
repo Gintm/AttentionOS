@@ -86,7 +86,7 @@ acknowledgements: { trialReelsRisk: true },
 
 ## Publishing details
 
-Posts go through the [publishing](publishing.md) module with `options.instagram.trialReel = true`. With [Zernio](../providers/zernio.md) that becomes `platformSpecificData.trialParams.graduationStrategy` (`"MANUAL"`, or `"SS_PERFORMANCE"` for automatic graduation) with `shareToFeed: false`; Blotato's adapter maps the same option to `trial.graduationStrategy`. Each post has its own idempotency key (`trial-<day>-<variation>`), so the publisher never gets it twice.
+Posts go through the [publishing](publishing.md) module with `options.instagram.trialReel = true`. With [Zernio](../providers/zernio.md) that becomes `platformOptions.trialParams.graduationStrategy` (`"MANUAL"`, or `"SS_PERFORMANCE"` for automatic graduation) with `shareToFeed: false`; Blotato's adapter maps the same option to `trial.graduationStrategy`. Each post has its own idempotency key (`trial-<day>-<variation>`), so the publisher never gets it twice.
 
 ## Files
 

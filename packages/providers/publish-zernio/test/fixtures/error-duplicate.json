@@ -1,1 +1,15 @@
-{ "error": "This content was already posted to this account in the last 24 hours", "type": "invalid_request_error", "code": "duplicate_content", "details": { "existingPostId": "6a0f1c2d3e4f5a6b7c8d9f10" } }
+{
+  "error": {
+    "code": "duplicate_content",
+    "type": "invalid_request_error",
+    "message": "This content was already posted to this account in the last 24 hours",
+    "param": null,
+    "issues": [],
+    "requestId": "req_demo_0001",
+    "retryable": false,
+    "docUrl": "https://docs.zernio.com/errors/duplicate_content",
+    "details": {
+      "existingPostId": "6a0f1c2d3e4f5a6b7c8d9f10"
+    }
+  }
+}

@@ -1,1 +1,12 @@
-{ "error": "Invalid API key", "type": "authentication_error", "code": "invalid_credentials" }
+{
+  "error": {
+    "code": "invalid_credentials",
+    "type": "authentication_error",
+    "message": "Invalid API key",
+    "param": null,
+    "issues": [],
+    "requestId": "req_demo_0001",
+    "retryable": false,
+    "docUrl": "https://docs.zernio.com/errors/invalid_credentials"
+  }
+}

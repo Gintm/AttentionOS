@@ -1,1 +1,28 @@
-{ "automation": { "_id": "6a0f1c2d3e4f5a6b7c8d9a01", "accountId": "6a0f1c2d3e4f5a6b7c8d9e01", "keywords": ["stitch", "Stitch", "STITCH"], "platformPostId": "18000000000000042", "isActive": true } }
+{
+  "id": "6a0f1c2d3e4f5a6b7c8d9a01",
+  "name": "keyword: Stitch",
+  "status": "active",
+  "trigger": {
+    "type": "comment.keyword",
+    "profileId": "6a0f1c2d3e4f5a6b7c8d9e00",
+    "accountId": "6a0f1c2d3e4f5a6b7c8d9e01",
+    "platformPostId": "18000000000000042",
+    "filter": {
+      "left": {
+        "var": "comment.text"
+      },
+      "op": "matches_text",
+      "right": {
+        "keywords": [
+          "stitch",
+          "Stitch",
+          "STITCH"
+        ],
+        "mode": "word"
+      }
+    },
+    "entry": [
+      "dm"
+    ]
+  }
+}

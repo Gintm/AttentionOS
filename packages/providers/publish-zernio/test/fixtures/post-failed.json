@@ -1,7 +1,19 @@
 {
-  "post": {
-    "_id": "6a0f1c2d3e4f5a6b7c8d9f11",
-    "status": "failed",
-    "platforms": [{ "platform": "tiktok", "accountId": "6a0f1c2d3e4f5a6b7c8d9e02", "status": "failed", "errorMessage": "Video is shorter than 3 seconds", "errorCategory": "user_content" }]
-  }
+  "id": "6a0f1c2d3e4f5a6b7c8d9f11",
+  "status": "failed",
+  "scheduledFor": null,
+  "platforms": [
+    {
+      "platform": "tiktok",
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e02",
+      "status": "failed",
+      "platformPostId": null,
+      "platformPostUrl": null,
+      "error": {
+        "message": "Video is shorter than 3 seconds",
+        "category": "user_content",
+        "source": "platform"
+      }
+    }
+  ]
 }

@@ -1,1 +1,17 @@
-{ "error": "Rate limit exceeded", "details": { "currentCount": 61, "limit": 60, "retryAfterSeconds": 3 } }
+{
+  "error": {
+    "code": "rate_limited",
+    "type": "rate_limit_error",
+    "message": "Rate limit exceeded",
+    "param": null,
+    "issues": [],
+    "requestId": "req_demo_0001",
+    "retryable": true,
+    "docUrl": "https://docs.zernio.com/errors/rate_limited",
+    "details": {
+      "scope": "credential",
+      "limit": 60,
+      "retryAfterSeconds": 3
+    }
+  }
+}

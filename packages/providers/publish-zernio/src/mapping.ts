@@ -6,12 +6,12 @@ import {
 } from "@attentionos/core";
 
 /**
- * Pure request/response mapping for the Zernio REST API v1 (https://docs.zernio.com, OpenAPI at
- * https://zernio.com/openapi.json). Field names follow the spec; see docs/providers/zernio.md for the open questions.
+ * Pure request/response mapping for the Zernio REST API v2 (https://docs.zernio.com, OpenAPI at
+ * https://zernio.com/openapi-v2.json). Field names follow the spec; see docs/providers/zernio.md for the open questions.
  */
 
 export const PROVIDER = "zernio";
-export const BASE_URL = "https://zernio.com/api/v1";
+export const BASE_URL = "https://api.zernio.com/v2";
 
 /** Zernio calls X "twitter". Zernio supports more platforms than AttentionOS; the rest are skipped. */
 export const TO_ZERNIO: Record<Platform, string> = {
@@ -44,6 +44,11 @@ export function splitRef(ref: string, n: number): string[] {
   return [...parts.slice(0, n - 1), parts.slice(n - 1).join(":")];
 }
 
+/** One of Zernio's own comment ids: three parts, each URL-encoded because native ids may contain ':'. */
+export function commentRef(accountId: string, platformPostId: string, platformCommentId: string): string {
+  return joinRef(...[accountId, platformPostId, platformCommentId].map(encodeURIComponent));
+}
+
 /** Zernio wants a UUID-shaped Idempotency-Key (≤255 chars). Derive a stable one from our key. */
 export function idempotencyUuid(key: string): string {
   const h = createHash("sha256").update(key).digest("hex");
@@ -53,30 +58,24 @@ export function idempotencyUuid(key: string): string {
 // --- Accounts -------------------------------------------------------------------------------------------------
 
 export const accountSchema = z.looseObject({
-  _id: z.string(),
+  id: z.string(),
   platform: z.string(),
-  profileId: z.union([z.string(), z.looseObject({ _id: z.string() })]).nullish(),
+  profileId: z.string().nullish(),
   username: z.string().nullish(),
   displayName: z.string().nullish(),
   isActive: z.boolean().nullish(),
   needsReconnection: z.boolean().nullish(),
-  enabled: z.boolean().nullish(),
+  isEnabled: z.boolean().nullish(),
 });
-export const accountsResponse = z.looseObject({ accounts: z.array(accountSchema).default([]) });
-
-export function profileIdOf(a: z.output<typeof accountSchema>): string | undefined {
-  const p = a.profileId;
-  return typeof p === "string" ? p : p?._id;
-}
 
 export function mapAccount(a: z.output<typeof accountSchema>): SocialAccount | undefined {
   const platform = fromZernioPlatform(a.platform);
   if (!platform) return undefined;
-  const status: SocialAccount["status"] = a.needsReconnection ? "expired" : a.isActive === false || a.enabled === false ? "error" : "connected";
+  const status: SocialAccount["status"] = a.needsReconnection ? "expired" : a.isActive === false || a.isEnabled === false ? "error" : "connected";
   return {
-    providerAccountId: a._id,
+    providerAccountId: a.id,
     platform,
-    handle: (a.username ?? a.displayName ?? a._id).replace(/^@/, ""),
+    handle: (a.username ?? a.displayName ?? a.id).replace(/^@/, ""),
     ...(a.displayName ? { displayName: a.displayName } : {}),
     status,
   };
@@ -90,7 +89,12 @@ function compactObj<T extends Record<string, unknown>>(o: T): T {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as T;
 }
 
-export function buildPlatformSpecificData(req: PublishRequest): Record<string, unknown> | undefined {
+/**
+ * Per-platform settings (`platformOptions`). TikTok's `contentPreviewConfirmed` and `expressConsentGiven` are its
+ * posting-consent flags: AttentionOS only sets them because a human reviewed the post (approval queue or the autonomy
+ * level they chose). Business-app TikTok connections only accept public videos.
+ */
+export function buildPlatformOptions(req: PublishRequest): Record<string, unknown> | undefined {
   const o = req.options ?? {};
   const isVideo = req.media.some((m) => m.kind === "video");
   let data: Record<string, unknown> = {};
@@ -104,8 +108,21 @@ export function buildPlatformSpecificData(req: PublishRequest): Record<string, u
         collaborators: ig.collaborators?.length ? ig.collaborators.map((c) => c.replace(/^@/, "")) : undefined,
         // MANUAL unless the owner turned on automatic graduation (Zernio: "MANUAL" | "SS_PERFORMANCE").
         trialParams: trial ? { graduationStrategy: ig.trialGraduation === "SS_PERFORMANCE" ? "SS_PERFORMANCE" : "MANUAL" } : undefined,
-        instagramThumbnail: ig.coverUrl,
+        thumbnailUrl: ig.coverUrl,
         firstComment: ig.firstComment,
+      });
+      break;
+    }
+    case "tiktok": {
+      const tt = o.tiktok ?? {};
+      data = compactObj({
+        privacyLevel: TIKTOK_PRIVACY[tt.privacy ?? "public"],
+        allowComment: tt.allowComments ?? true,
+        allowDuet: isVideo ? tt.allowDuet ?? true : undefined,
+        allowStitch: isVideo ? tt.allowStitch ?? true : undefined,
+        videoMadeWithAi: tt.aiGenerated ?? false,
+        contentPreviewConfirmed: true,
+        expressConsentGiven: true,
       });
       break;
     }
@@ -126,76 +143,41 @@ export function buildPlatformSpecificData(req: PublishRequest): Record<string, u
   return Object.keys(data).length ? data : undefined;
 }
 
-/**
- * TikTok settings live at the body root (`tiktokSettings`). `content_preview_confirmed` and `express_consent_given`
- * are TikTok's posting-consent flags: AttentionOS only sets them because a human reviewed the post (approval queue or
- * the autonomy level they chose). Business-app TikTok connections only accept public videos.
- */
-export function buildTiktokSettings(req: PublishRequest): Record<string, unknown> | undefined {
-  if (req.platform !== "tiktok") return undefined;
-  const tt = req.options?.tiktok ?? {};
-  const isVideo = req.media.some((m) => m.kind === "video");
-  return compactObj({
-    privacy_level: TIKTOK_PRIVACY[tt.privacy ?? "public"],
-    allow_comment: tt.allowComments ?? true,
-    allow_duet: isVideo ? tt.allowDuet ?? true : undefined,
-    allow_stitch: isVideo ? tt.allowStitch ?? true : undefined,
-    video_made_with_ai: tt.aiGenerated ?? false,
-    content_preview_confirmed: true,
-    express_consent_given: true,
-  });
-}
-
-/** POST /v1/posts body. `scheduledFor` is always sent as UTC ISO-8601 with a Z, so `timezone` doesn't matter. */
+/** POST /v2/posts body. `scheduledFor` is always sent as UTC ISO-8601 with a Z, so `timezone` doesn't matter. */
 export function buildCreatePostBody(req: PublishRequest, mediaUrls: { url: string; kind: "video" | "image"; mimeType?: string }[]): Record<string, unknown> {
-  const platformSpecificData = buildPlatformSpecificData(req);
   const body: Record<string, unknown> = {
     content: req.caption,
     mediaItems: mediaUrls.map((m) => compactObj({ type: m.kind, url: m.url, mimeType: m.mimeType })),
-    platforms: [compactObj({ platform: TO_ZERNIO[req.platform], accountId: req.accountId, platformSpecificData })],
+    platforms: [compactObj({ platform: TO_ZERNIO[req.platform], accountId: req.accountId, platformOptions: buildPlatformOptions(req) })],
     // Echoed back in webhooks, so events can be matched to our post without a lookup.
     metadata: { attentionosKey: req.idempotencyKey },
+    // Our own id for the post, to find it again when the answer to this request was lost.
+    externalId: req.idempotencyKey,
   };
-  const tiktokSettings = buildTiktokSettings(req);
-  if (tiktokSettings) body.tiktokSettings = tiktokSettings;
   if (req.scheduledAt) body.scheduledFor = new Date(req.scheduledAt).toISOString();
   else body.publishNow = true;
   return body;
 }
 
-export const platformEntrySchema = z.looseObject({
+const platformEntrySchema = z.looseObject({
   platform: z.string().nullish(),
-  accountId: z.union([z.string(), z.looseObject({ _id: z.string() })]).nullish(),
+  accountId: z.string().nullish(),
   status: z.string().nullish(),
   platformPostId: z.string().nullish(),
   platformPostUrl: z.string().nullish(),
-  publishedUrl: z.string().nullish(),
-  publishedAt: z.string().nullish(),
-  errorMessage: z.string().nullish(),
-  errorCategory: z.string().nullish(),
+  error: z.looseObject({ message: z.string().nullish(), category: z.string().nullish() }).nullish(),
 });
 export const postSchema = z.looseObject({
-  _id: z.string().optional(),
-  id: z.string().optional(),
+  id: z.string(),
   status: z.string().nullish(),
   scheduledFor: z.string().nullish(),
-  publishedAt: z.string().nullish(),
-  content: z.string().nullish(),
   platforms: z.array(platformEntrySchema).default([]),
 });
-export const postEnvelope = z.looseObject({ post: postSchema, message: z.string().optional() });
 
 export type ZernioPublishResult = PublishResult & { error?: string; errorCategory?: string };
 
-export function accountIdOf(e: z.output<typeof platformEntrySchema>): string | undefined {
-  const a = e.accountId;
-  return typeof a === "string" ? a : a?._id;
-}
-
 /** Collapses Zernio's post + per-platform status into one result for the (single) platform we posted to. */
 export function mapPost(post: z.output<typeof postSchema>, platform?: Platform): ZernioPublishResult {
-  const id = post._id ?? post.id;
-  if (!id) throw new ProviderError(PROVIDER, "upstream", "Zernio returned a post without an id");
   const entry = post.platforms.find((p) => !platform || p.platform === TO_ZERNIO[platform]) ?? post.platforms[0];
   const entryStatus = entry?.status ?? undefined;
   let status: PublishResult["status"];
@@ -203,15 +185,14 @@ export function mapPost(post: z.output<typeof postSchema>, platform?: Platform):
   else if (post.status === "published" || entryStatus === "published") status = "published";
   else if (post.status === "scheduled" || post.status === "draft") status = "scheduled";
   else status = "publishing"; // publishing, partial (with our entry still pending), processing, uploading
-  const url = entry?.platformPostUrl ?? entry?.publishedUrl ?? undefined;
   return compactObj({
-    providerPostId: id,
+    providerPostId: post.id,
     status,
-    url: url ?? undefined,
+    url: entry?.platformPostUrl ?? undefined,
     platformPostId: entry?.platformPostId ?? undefined,
     scheduledAt: post.scheduledFor ?? undefined,
-    error: status === "failed" ? entry?.errorMessage ?? (post.status === "cancelled" ? "cancelled" : undefined) ?? undefined : undefined,
-    errorCategory: entry?.errorCategory ?? undefined,
+    error: status === "failed" ? entry?.error?.message ?? (post.status === "cancelled" ? "cancelled" : undefined) ?? undefined : undefined,
+    errorCategory: entry?.error?.category ?? undefined,
   }) as ZernioPublishResult;
 }
 
@@ -231,6 +212,39 @@ export const DEFAULT_FOLLOW_GATE = {
   notFollowingMessage: "It looks like you're not following yet. Follow, then tap the button again.",
 };
 
+const NOT_FOLLOWING = [{ id: "not_following", variable: "contact.isFollower", operator: "not_equals", value: "true" }];
+
+/**
+ * The follow gate. Followers get the DM at once; when Instagram hasn't said whether someone follows, they get the gate
+ * message, and known non-followers get the "not following yet" one. A tap on either button checks again.
+ */
+function followGateSteps(gateText: string | undefined) {
+  const { message, buttonLabel, notFollowingMessage } = DEFAULT_FOLLOW_GATE;
+  const notFollowing = { via: "trigger", text: notFollowingMessage, confirmLabel: buttonLabel };
+  return {
+    nodes: [
+      { id: "audience", type: "condition", config: { rules: NOT_FOLLOWING } },
+      { id: "gate", type: "messages.send", config: { via: "trigger", unlock: "follow", text: gateText || message, confirmLabel: buttonLabel } },
+      { id: "decline", type: "messages.send", config: notFollowing },
+      { id: "gate_wait", type: "wait_for_event", config: { event: "button_tap" } },
+      { id: "gate_check", type: "condition", config: { rules: NOT_FOLLOWING, fresh: true } },
+      { id: "nudge", type: "messages.send", config: notFollowing },
+    ],
+    edges: [
+      { source: "audience", target: "dm", sourceHandle: "default" },
+      { source: "audience", target: "gate", sourceHandle: "unknown" },
+      { source: "audience", target: "decline", sourceHandle: "not_following" },
+      { source: "gate", target: "gate_wait", sourceHandle: "sent" },
+      { source: "decline", target: "gate_wait", sourceHandle: "sent" },
+      { source: "gate_wait", target: "gate_check", sourceHandle: "tapped" },
+      { source: "gate_check", target: "dm", sourceHandle: "default" },
+      { source: "gate_check", target: "dm", sourceHandle: "unknown" },
+      { source: "gate_check", target: "nudge", sourceHandle: "not_following" },
+      { source: "nudge", target: "gate_wait" },
+    ],
+  };
+}
+
 export function buildCommentAutomationBody(req: DmAutomationRequest, profileId: string): Record<string, unknown> {
   if ([...req.dmText].length > 640 && (req.buttons?.length ?? 0) > 0) throw new ProviderError(PROVIDER, "invalid_request", "with buttons, the DM text must be 640 characters or less");
   if ((req.buttons?.length ?? 0) > 3) throw new ProviderError(PROVIDER, "invalid_request", "at most 3 buttons");
@@ -240,155 +254,134 @@ export function buildCommentAutomationBody(req: DmAutomationRequest, profileId: 
     throw new ProviderError(PROVIDER, "invalid_request", "keyword automations must be scoped to one post so the keyword can't fire on other posts");
   }
   const scope = isZernioId(req.providerPostId) ? { postId: req.providerPostId } : { platformPostId: req.providerPostId };
-  return compactObj({
-    profileId,
-    accountId: req.accountId,
+  const gate = req.requireFollow ? followGateSteps(req.followGateText) : { nodes: [], edges: [] };
+  const buttons = req.buttons?.length ? req.buttons.map((b) => ({ type: "url", title: b.label, url: b.url })) : undefined;
+  return {
     name: `keyword: ${req.keyword}`.slice(0, 100),
-    trigger: "comment",
-    ...scope,
-    keywords: keywordVariants(req.keyword),
-    // "contains" (Zernio's default) fires inside other words ("app" fires on "happy"); "word" needs the whole word.
-    matchMode: req.matchMode === "exact_word" ? "word" : "contains",
-    dmMessage: req.dmText,
-    buttons: req.buttons?.length ? req.buttons.map((b) => ({ type: "url", title: b.label, url: b.url })) : undefined,
-    commentReply: req.replyComment,
-    publicReplyPolicy: req.replyComment ? "after_dm" : undefined,
-    repeatPolicy: { mode: "once" },
-    ...(req.requireFollow
-      ? {
-        audience: { followerStatus: "follower", whenUnknown: "verify" },
-        followGate: { ...DEFAULT_FOLLOW_GATE, ...(req.followGateText ? { message: req.followGateText } : {}) },
-      }
-      : {}),
-    isActive: true,
-  });
+    status: "active",
+    trigger: {
+      type: "comment.keyword",
+      profileId,
+      accountId: req.accountId,
+      ...scope,
+      filter: {
+        left: { var: "comment.text" },
+        op: "matches_text",
+        // "contains" fires inside other words ("app" fires on "happy"); "word" needs the whole word.
+        right: { keywords: keywordVariants(req.keyword), mode: req.matchMode === "exact_word" ? "word" : "contains" },
+      },
+      entry: [req.requireFollow ? "audience" : "dm"],
+    },
+    // Zernio's comment-to-DM steps have fixed ids, one per role.
+    graph: {
+      nodes: [
+        ...gate.nodes,
+        { id: "dm", type: "messages.send", config: compactObj({ via: "trigger", text: req.dmText, buttons }) },
+        ...(req.replyComment ? [{ id: "reply", type: "comments.reply", config: { text: req.replyComment, publicReplyPolicy: "after_dm", secondsAfterTrigger: 0 } }] : []),
+      ],
+      edges: [...gate.edges, ...(req.replyComment ? [{ source: "dm", target: "reply", sourceHandle: "sent" }] : [])],
+    },
+    limits: { repeat: { mode: "once" } },
+  };
 }
 
 export const automationSchema = z.looseObject({
-  _id: z.string().optional(),
-  id: z.string().optional(),
-  accountId: z.union([z.string(), z.looseObject({ _id: z.string() })]).nullish(),
-  keywords: z.array(z.string()).nullish(),
-  platformPostId: z.string().nullish(),
-  postId: z.string().nullish(),
-  isActive: z.boolean().nullish(),
+  id: z.string(),
+  status: z.string().nullish(),
+  trigger: z.looseObject({
+    platformPostId: z.string().nullish(),
+    postId: z.string().nullish(),
+    filter: z.looseObject({ right: z.looseObject({ keywords: z.array(z.string()).nullish() }).nullish() }).nullish(),
+  }).nullish(),
 });
 
 // --- Analytics ------------------------------------------------------------------------------------------------
 
-const num = (v: unknown): number | undefined => {
-  if (v === null || v === undefined || v === "") return undefined;
-  const n = typeof v === "number" ? v : Number(v);
-  return Number.isFinite(n) ? n : undefined;
-};
-/** Rates may come as 0–1 or 0–100; we store 0–1. */
-const rate = (v: unknown): number | undefined => {
-  const n = num(v);
-  if (n === undefined) return undefined;
-  return n > 1 ? n / 100 : n;
-};
+const num = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
-/** First finite number among the keys. */
-const pick = (a: Record<string, unknown>, ...keys: string[]): number | undefined => {
-  for (const k of keys) {
-    const v = num(a[k]);
-    if (v !== undefined) return v;
-  }
-  return undefined;
-};
+const fromPercent = (v: number): number => Math.round(v * 100) / 10_000;
 
-/** A retention curve in any of the shapes platforms return: [{ t|second|time, pct|value|retention }] or a bare array. */
-export function mapRetention(v: unknown, durationS?: number): { t: number; pct: number }[] | undefined {
-  if (!Array.isArray(v) || v.length < 2) return undefined;
-  const pts: { t: number; pct: number }[] = [];
-  v.forEach((p, i) => {
-    if (typeof p === "number") {
-      pts.push({ t: i, pct: p });
-      return;
-    }
-    if (!p || typeof p !== "object") return;
-    const o = p as Record<string, unknown>;
-    // YouTube reports elapsedVideoTimeRatio (0–1 of the video) and audienceWatchRatio.
-    const ratioT = num(o.elapsedVideoTimeRatio);
-    const t = num(o.t) ?? num(o.second) ?? num(o.time) ?? num(o.seconds) ?? (ratioT !== undefined && durationS ? ratioT * durationS : ratioT);
-    const pct = num(o.pct) ?? num(o.value) ?? num(o.retention) ?? num(o.audienceWatchRatio);
-    if (t !== undefined && pct !== undefined) pts.push({ t, pct });
-  });
+/** Zernio's retention curve: second of the video → share still watching (0–1 or percent, depending on the platform). */
+export function mapRetention(curve: Record<string, unknown> | null | undefined): { t: number; pct: number }[] | undefined {
+  const pts = Object.entries(curve ?? {})
+    .map(([t, share]) => ({ t: Number(t), pct: num(share) }))
+    .filter((p): p is { t: number; pct: number } => Number.isFinite(p.t) && p.pct !== undefined)
+    .sort((x, y) => x.t - y.t);
   if (pts.length < 2) return undefined;
   const scale = pts.some((p) => p.pct > 1.5) ? 1 : 100;
-  return pts.map((p) => ({ t: Math.round(p.t * 100) / 100, pct: Math.max(0, Math.min(100, Math.round(p.pct * scale * 10) / 10)) }));
+  return pts.map((p) => ({ t: p.t, pct: Math.max(0, Math.min(100, Math.round(p.pct * scale * 10) / 10)) }));
 }
 
+/** One row of `GET /metrics/posts`: one published post on one platform. A metric is null when the platform doesn't report it. */
+export const postMetricsSchema = z.looseObject({
+  postId: z.string().nullish(),
+  platform: z.string().nullish(),
+  platformPostId: z.string().nullish(),
+  platformPostUrl: z.string().nullish(),
+  publishedAt: z.string().nullish(),
+  metrics: z.record(z.string(), z.number().nullish()).default({}),
+  breakdowns: z.looseObject({ retentionCurve: z.record(z.string(), z.unknown()).nullish() }).nullish(),
+  post: z.looseObject({ content: z.string().nullish(), videoDurationSeconds: z.number().nullish() }).nullish(),
+});
+
 /**
- * Zernio's per-platform analytics object → a snapshot. Field names differ by platform and API version
- * (camelCase and snake_case both appear), so every metric reads a short list of known aliases:
- * - watch time: igReelsAvgWatchTime / avgWatchTime (ms), averageTimeWatched (TikTok, s), averageViewDuration (YouTube, s)
- * - skip rate: reelsSkipRate / reels_skip_rate; completion: completionRate / fullVideoWatchedRate / averageViewPercentage
- * - follows: follows / newFollowers / subscribersGained; profile visits: profileViews / profile_views / profileVisits
- * Clicks, impressions, reposts and any retention curve go to `raw.aos` (the shape the CSV import uses too).
+ * A metrics row → a snapshot. Watch time arrives in ms and skip rate in percent. Clicks, impressions, reposts and any
+ * retention curve go to `raw.aos` (the shape the CSV import uses too).
  */
-export function mapAnalytics(args: {
-  platform: Platform;
-  platformPostId: string;
-  providerPostId?: string;
-  url?: string;
-  publishedAt?: string;
-  caption?: string;
-  capturedAt: string;
-  analytics: Record<string, unknown>;
-}): PostMetricsSnapshot {
-  const a = args.analytics;
-  const watchMs = pick(a, "igReelsAvgWatchTime", "ig_reels_avg_watch_time", "avgWatchTime", "avg_watch_time");
-  const watchS = pick(a, "averageTimeWatched", "averageViewDuration", "average_view_duration", "avgWatchTimeSeconds");
-  const durationS = pick(a, "videoDurationSeconds", "video_duration_seconds", "durationSeconds", "duration");
-  const aos: Record<string, unknown> = {};
-  const clicks = pick(a, "clicks", "websiteClicks", "website_clicks", "linkClicks", "link_clicks");
-  const impressions = pick(a, "impressions");
-  const reposts = pick(a, "reposts");
-  if (clicks !== undefined) aos.clicks = clicks;
-  if (impressions !== undefined) aos.impressions = impressions;
-  if (reposts !== undefined) aos.reposts = reposts;
-  const retention = mapRetention(a.retentionCurve ?? a.retention_curve ?? a.audienceRetention ?? a.retention, durationS);
-  if (retention) aos.retention = retention;
+export function mapPostMetrics(row: z.output<typeof postMetricsSchema>, capturedAt: string): PostMetricsSnapshot | undefined {
+  const platform = fromZernioPlatform(row.platform);
+  if (!platform || !row.platformPostId) return undefined;
+  const m = row.metrics;
+  const skipRate = num(m.skipRate);
+  const completionRate = num(m.completionRate);
+  const aos = compactObj({
+    // TikTok reports website clicks apart; the other platforms only have `clicks`.
+    clicks: num(m.clicks) ?? num(m.websiteClicks),
+    impressions: num(m.impressions),
+    reposts: num(m.reposts),
+    retention: mapRetention(row.breakdowns?.retentionCurve),
+  });
   return compactObj({
-    platformPostId: args.platformPostId,
-    providerPostId: args.providerPostId,
-    platform: args.platform,
-    capturedAt: args.capturedAt,
-    url: args.url,
-    publishedAt: args.publishedAt,
-    caption: args.caption,
-    durationS,
-    views: pick(a, "views", "plays", "videoViews", "video_views"),
-    reach: pick(a, "reach"),
-    likes: pick(a, "likes"),
-    comments: pick(a, "comments"),
-    shares: pick(a, "shares"),
-    saves: pick(a, "saves", "saved"),
-    // Instagram returns follows as null on Reels; TikTok/YouTube name it differently.
-    follows: pick(a, "follows", "newFollowers", "new_followers", "subscribersGained"),
-    profileVisits: pick(a, "profileViews", "profile_views", "profileVisits", "profile_visits"),
-    avgWatchTimeS: watchMs !== undefined ? watchMs / 1000 : watchS,
-    skipRate: rate(a.reelsSkipRate ?? a.reels_skip_rate),
-    completionRate: rate(a.completionRate ?? a.completion_rate ?? a.fullVideoWatchedRate ?? a.averageViewPercentage),
-    raw: Object.keys(aos).length ? { ...a, aos } : a,
+    platformPostId: row.platformPostId,
+    providerPostId: row.postId ?? undefined,
+    platform,
+    capturedAt,
+    url: row.platformPostUrl ?? undefined,
+    publishedAt: row.publishedAt ?? undefined,
+    caption: row.post?.content || undefined,
+    durationS: num(row.post?.videoDurationSeconds),
+    views: num(m.views),
+    reach: num(m.reach),
+    likes: num(m.likes),
+    comments: num(m.comments),
+    shares: num(m.shares),
+    saves: num(m.saves),
+    follows: num(m.follows),
+    profileVisits: num(m.profileViews),
+    // 0 means "not a video": no one watches a Reel for exactly 0 ms on average.
+    avgWatchTimeS: m.averageWatchTime ? m.averageWatchTime / 1000 : undefined,
+    skipRate: skipRate === undefined ? undefined : fromPercent(skipRate),
+    // Zernio's reference says percent, but TikTok's own 0–1 share arrives as it is. Read both.
+    completionRate: completionRate !== undefined && completionRate > 1 ? fromPercent(completionRate) : completionRate,
+    raw: Object.keys(aos).length ? { ...m, aos } : m,
   }) as PostMetricsSnapshot;
 }
 
-/** One day of an account's follower history (from GET /accounts/follower-stats). */
+/** One day of an account's follower history (from GET /metrics/accounts). */
 export type ZernioAccountStat = { day: string; platform?: Platform; followers?: number; capturedAt: string };
 
-export function mapFollowerStats(body: unknown, accountId: string, capturedAt: string): ZernioAccountStat[] {
-  const b = body as { stats?: Record<string, unknown>; accounts?: { _id?: unknown; platform?: unknown }[] } | null;
-  const stats = b?.stats;
-  const acct = Array.isArray(b?.accounts) ? b.accounts.find((x) => x?._id === accountId) : undefined;
-  const platform = typeof acct?.platform === "string" ? fromZernioPlatform(acct.platform) : undefined;
-  const rows = stats && Array.isArray(stats[accountId]) ? (stats[accountId] as unknown[]) : [];
+export const accountMetricsSchema = z.looseObject({
+  date: z.string().nullish(),
+  platform: z.string().nullish(),
+  metrics: z.looseObject({ followers: z.number().nullish() }).nullish(),
+});
+
+export function mapFollowerStats(rows: z.output<typeof accountMetricsSchema>[], capturedAt: string): ZernioAccountStat[] {
   const out: ZernioAccountStat[] = [];
   for (const r of rows) {
-    const o = r as Record<string, unknown> | null;
-    const day = typeof o?.date === "string" ? o.date.slice(0, 10) : undefined;
-    const followers = num(o?.followers);
+    const day = r.date?.slice(0, 10);
+    const followers = num(r.metrics?.followers);
+    const platform = fromZernioPlatform(r.platform);
     if (!day || !/^\d{4}-\d{2}-\d{2}$/.test(day) || followers === undefined) continue;
     out.push({ day, followers, capturedAt, ...(platform ? { platform } : {}) });
   }
@@ -397,12 +390,14 @@ export function mapFollowerStats(body: unknown, accountId: string, capturedAt: s
 
 // --- Errors ---------------------------------------------------------------------------------------------------
 
-/** `{ error, type, code, param, details, platform, platformError }`. Branch on type/code, never on the message. */
+/** `{ error: { code, type, message, param, details, requestId, ... } }`. Branch on type/code, never on the message. */
 export const errorBody = z.looseObject({
-  error: z.string().optional(),
-  type: z.string().optional(),
-  code: z.string().optional(),
-  details: z.looseObject({ retryAfterSeconds: z.number().optional(), existingPostId: z.string().optional() }).optional(),
+  error: z.looseObject({
+    code: z.string().optional(),
+    type: z.string().optional(),
+    message: z.string().optional(),
+    details: z.looseObject({ retryAfterSeconds: z.number().optional(), existingPostId: z.string().optional() }).nullish(),
+  }),
 });
 
 const TYPE_TO_CODE: Record<string, ProviderErrorCode> = {
@@ -418,7 +413,7 @@ const TYPE_TO_CODE: Record<string, ProviderErrorCode> = {
 export function describeError(status: number, body: unknown): { code?: ProviderErrorCode; message?: string; vendorCode?: string } {
   const parsed = errorBody.safeParse(body);
   if (!parsed.success) return {};
-  const { type, code, error } = parsed.data;
+  const { type, code, message } = parsed.data.error;
   if (code === "not_thread_owner") {
     return { code: "conflict", vendorCode: code, message: "Another app controls this Instagram conversation (Meta thread control), so Zernio can't reply. Hand the conversation to Zernio or reply from that app." };
   }
@@ -428,16 +423,16 @@ export function describeError(status: number, body: unknown): { code?: ProviderE
   if (code === "insufficient_permissions") {
     return { code: "auth", vendorCode: code, message: "This Zernio API key isn't allowed to do that (restricted key). Create a key with the right access." };
   }
-  if (code === "idempotency_conflict") return { code: "conflict", vendorCode: code, message: "The same request is still being processed; try again shortly." };
+  if (code === "idempotency_conflict") return { code: "upstream", vendorCode: code, message: "The same request is still being processed; try again shortly." };
   return {
     ...(type && TYPE_TO_CODE[type] ? { code: TYPE_TO_CODE[type] } : {}),
     ...(code ? { vendorCode: code } : {}),
-    ...(error ? { message: `Zernio: ${error}` } : {}),
+    ...(message ? { message: `Zernio: ${message}` } : {}),
   };
 }
 
 export function retryAfterFromBody(body: unknown): number | undefined {
   const parsed = errorBody.safeParse(body);
-  const s = parsed.success ? parsed.data.details?.retryAfterSeconds : undefined;
+  const s = parsed.success ? parsed.data.error.details?.retryAfterSeconds : undefined;
   return s !== undefined ? s * 1000 : undefined;
 }

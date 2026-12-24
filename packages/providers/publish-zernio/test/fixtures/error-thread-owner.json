@@ -1,1 +1,12 @@
-{ "error": "Another app controls this thread", "type": "platform_error", "code": "not_thread_owner" }
+{
+  "error": {
+    "code": "not_thread_owner",
+    "type": "platform_error",
+    "message": "Another app controls this thread",
+    "param": null,
+    "issues": [],
+    "requestId": "req_demo_0001",
+    "retryable": false,
+    "docUrl": "https://docs.zernio.com/errors/not_thread_owner"
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "data": [
+    {
+      "postId": "6a0f1c2d3e4f5a6b7c8d9f10",
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e01",
+      "platform": "instagram",
+      "platformPostId": "18000000000000042",
+      "platformPostUrl": "https://www.instagram.com/reel/QF0000demo/",
+      "publishedAt": "2026-10-14T12:00:04.000Z",
+      "metrics": {
+        "impressions": 5400,
+        "reach": 4100,
+        "likes": 320,
+        "comments": 58,
+        "shares": 21,
+        "saves": 44,
+        "views": 9100,
+        "follows": null,
+        "averageWatchTime": 6400,
+        "skipRate": 41.5,
+        "completionRate": null,
+        "profileViews": 37,
+        "clicks": null
+      },
+      "post": {
+        "content": "Three ways to make a hand-bound notebook last.",
+        "mediaType": "video",
+        "videoDurationSeconds": 18
+      },
+      "breakdowns": {
+        "retentionCurve": {}
+      }
+    },
+    {
+      "postId": null,
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e02",
+      "platform": "tiktok",
+      "platformPostId": "7400000000000000002",
+      "platformPostUrl": null,
+      "publishedAt": "2026-10-13T12:00:00.000Z",
+      "metrics": {
+        "views": 5000,
+        "averageWatchTime": 7500,
+        "completionRate": 0.21,
+        "follows": 12,
+        "profileViews": 40,
+        "clicks": null,
+        "websiteClicks": 9,
+        "reposts": 3
+      },
+      "post": {
+        "content": "",
+        "mediaType": "video",
+        "videoDurationSeconds": null
+      },
+      "breakdowns": {
+        "retentionCurve": {
+          "10": 0.5,
+          "0": 1,
+          "2": 0.804
+        }
+      }
+    },
+    {
+      "postId": null,
+      "accountId": "6a0f1c2d3e4f5a6b7c8d9e04",
+      "platform": "pinterest",
+      "platformPostId": "900",
+      "metrics": {
+        "views": 1
+      }
+    }
+  ],
+  "pagination": {
+    "nextCursor": null,
+    "hasMore": false
+  }
+}

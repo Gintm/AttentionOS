@@ -421,15 +421,14 @@ const ZERNIO_PLATFORMS: Record<string, ConnectedAccount["platform"]> = {
 };
 
 /** Zernio's account list in AttentionOS terms (same mapping as the publish-zernio provider). */
-export function mapZernioAccounts(body: unknown): ConnectedAccount[] {
-  const list = (body as { accounts?: unknown[] } | null)?.accounts ?? [];
+export function mapZernioAccounts(list: readonly unknown[]): ConnectedAccount[] {
   const out: ConnectedAccount[] = [];
-  for (const raw of Array.isArray(list) ? list : []) {
-    const a = (raw ?? {}) as { platform?: unknown; username?: unknown; displayName?: unknown; _id?: unknown; isActive?: unknown; enabled?: unknown; needsReconnection?: unknown };
+  for (const raw of list) {
+    const a = (raw ?? {}) as { platform?: unknown; username?: unknown; displayName?: unknown; id?: unknown; isActive?: unknown; isEnabled?: unknown; needsReconnection?: unknown };
     const platform = typeof a.platform === "string" ? ZERNIO_PLATFORMS[a.platform] : undefined;
     if (!platform) continue;
-    const handle = String(a.username ?? a.displayName ?? a._id ?? "").replace(/^@/, "").slice(0, 120);
-    const status: ConnectedAccount["status"] = a.needsReconnection ? "expired" : a.isActive === false || a.enabled === false ? "error" : "connected";
+    const handle = String(a.username ?? a.displayName ?? a.id ?? "").replace(/^@/, "").slice(0, 120);
+    const status: ConnectedAccount["status"] = a.needsReconnection ? "expired" : a.isActive === false || a.isEnabled === false ? "error" : "connected";
     out.push({ platform, handle, status });
   }
   return out.slice(0, 40);
@@ -450,11 +449,28 @@ async function getJson(url: string, init: RequestInit = {}): Promise<{ status: n
   return { status: res.status, body };
 }
 
-/** Every account the key can see. No page/limit: Zernio rejects a request that sends only one of the two. */
-export function zernioAccountsUrl(profileId?: string): string {
-  const url = new URL("https://zernio.com/api/v1/accounts");
+export function zernioAccountsUrl(profileId?: string, cursor?: string): string {
+  const url = new URL("https://api.zernio.com/v2/accounts");
+  url.searchParams.set("limit", "100");
   if (profileId) url.searchParams.set("profileId", profileId);
+  if (cursor) url.searchParams.set("cursor", cursor);
   return url.toString();
+}
+
+/** Every account the key can see, page by page. Stops at the first error and returns its status. */
+async function listZernioAccounts(key: string, profileId?: string): Promise<{ status: number; accounts: unknown[] }> {
+  const accounts: unknown[] = [];
+  let cursor: string | undefined;
+  do {
+    const { status, body } = await getJson(zernioAccountsUrl(profileId, cursor), {
+      headers: { authorization: `Bearer ${key}`, accept: "application/json" },
+    });
+    if (status >= 400) return { status, accounts: [] };
+    const page = body as { data?: unknown[]; pagination?: { hasMore?: boolean; nextCursor?: string | null } } | null;
+    accounts.push(...(page?.data ?? []));
+    cursor = page?.pagination?.hasMore ? page.pagination.nextCursor ?? undefined : undefined;
+  } while (cursor);
+  return { status: 200, accounts };
 }
 
 /** Light, read-only checks with the key saved in .env (the same endpoints the providers' health checks use). */
@@ -465,12 +481,10 @@ export async function checkConnection(id: ConnectionId, ws: StudioWorkspace = wo
       const key = secret(ws, "ZERNIO_API_KEY");
       if (!key) return { ok: false, detail: "Paste your Zernio API key first." };
       const profile = secret(ws, "ZERNIO_PROFILE_ID");
-      const r = await getJson(zernioAccountsUrl(profile), {
-        headers: { authorization: `Bearer ${key}`, accept: "application/json" },
-      });
+      const r = await listZernioAccounts(key, profile);
       if (r.status === 401 || r.status === 403) return { ok: false, detail: "Zernio didn't accept that key. Copy it again from the Zernio dashboard." };
       if (r.status >= 400) return { ok: false, detail: `Zernio answered with an error (${r.status}). Try again in a minute.` };
-      const accounts = mapZernioAccounts(r.body);
+      const accounts = mapZernioAccounts(r.accounts);
       const broken = accounts.filter((a) => a.status !== "connected");
       return accounts.length
         ? {

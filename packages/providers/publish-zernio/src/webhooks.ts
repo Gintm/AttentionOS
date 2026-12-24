@@ -109,14 +109,15 @@ const platformEntrySchema = z.looseObject({
   platformPostUrl: z.string().nullish(),
   publishedUrl: z.string().nullish(),
   errorMessage: z.string().nullish(),
-  error: z.looseObject({ message: z.string().nullish() }).nullish(),
+  // Text in dashboard webhooks, an object in API v2 ones.
+  error: z.union([z.string(), z.looseObject({ message: z.string().nullish() })]).nullish(),
 });
 
 function platformState(e: z.output<typeof platformEntrySchema>): PostPlatformState {
   const platform = fromZernioPlatform(e.platform);
   const accountId = typeof e.accountId === "string" ? e.accountId : e.accountId?._id;
   const url = e.platformPostUrl ?? e.publishedUrl;
-  const error = e.error?.message ?? e.errorMessage;
+  const error = (typeof e.error === "string" ? e.error : e.error?.message) ?? e.errorMessage;
   return {
     ...(platform ? { platform } : {}),
     ...(accountId ? { accountId } : {}),
@@ -177,12 +178,13 @@ const resourceEnvelope = z.looseObject({
   type: z.string(),
   apiVersion: z.literal(2),
   createdAt: z.string(),
+  dataTruncated: z.boolean().optional(),
   data: z.looseObject({
     accountId: z.string().nullish(),
     conversation: z.looseObject({ platformConversationId: z.string().nullish() }).nullish(),
     attribution: z.looseObject({ automationId: z.string().nullish() }).nullish(),
     post: z.looseObject({ id: z.string().nullish(), platformPostId: z.string().nullish() }).nullish(),
-    // The API's own resource. Over ~10 KB Zernio sends only its ids (`dataTruncated: true`), so the rest is optional.
+    // The API's own resource. Over 10,000 characters Zernio sends only its ids (`dataTruncated: true`), so the rest is optional.
     object: z.looseObject({
       id: z.string().nullish(),
       status: z.string().nullish(),
@@ -208,12 +210,16 @@ const resourceEnvelope = z.looseObject({
   }),
 });
 
+/** Events that mean nothing without the full resource. When Zernio cut it, the next status or comment check reads it instead. */
+const NEEDS_FULL_RESOURCE = new Set(["post.published", "post.partial", "post.failed", "post.platform.published", "post.platform.failed", "comment.received"]);
+
 function normalizeResourceEvent(p: z.output<typeof resourceEnvelope>): NormalizedEvent {
   const { object: o, ...data } = p.data;
   const base: Base = { eventId: p.id, at: p.createdAt, provider: "zernio" };
   const accountId = data.accountId ?? o.accountId ?? undefined;
   const platform = fromZernioPlatform(o.platform);
 
+  if (p.dataTruncated && NEEDS_FULL_RESOURCE.has(p.type)) return { ...base, type: "unknown", event: p.type };
   if (p.type.startsWith("post.external.")) {
     return { ...base, type: p.type as "post.external.created", ...(accountId ? { accountId } : {}), ...(o.platformPostId ? { platformPostId: o.platformPostId } : {}), ...(platform ? { platform } : {}) };
   }
